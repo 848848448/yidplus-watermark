@@ -1,19 +1,22 @@
 name: watermark
-# Every 5 minutes: ask control.yidplus.com for videos waiting for the logo,
-# burn it in with ffmpeg, upload the result. No jobs = exits in seconds.
+# Ask control.yidplus.com for videos waiting for the logo, burn it in with
+# ffmpeg, upload the result. One run stays awake ~5 h 30 m, polling every
+# 20 s, then dispatches the next run of this same workflow (self-chaining);
+# the cron schedule below stays as a backstop that restarts the chain.
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
 concurrency:
-  group: watermark
+  group: watermark-chain
   cancel-in-progress: false
 permissions:
   contents: write
+  actions: write
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - name: ffmpeg (cached static build)
@@ -32,6 +35,7 @@ jobs:
         env:
           WM_KEY: ${{ secrets.WM_KEY }}
           CONTROL_URL: ${{ secrets.CONTROL_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 watermark.py
       - name: Keep the schedule alive (GitHub pauses schedules after 60 quiet days)
         run: |
