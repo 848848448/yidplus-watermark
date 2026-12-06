@@ -46,7 +46,7 @@ def dispatch_next():
     try:
         body = json.dumps({"ref": "main"}).encode()
         r = urllib.request.Request(
-            "https://api.github.com/repos/848848448/yidplus-watermark/actions/workflows/watermark.yml/dispatches",
+            "https://api.github.com/repos/848848448/yidplus-watermark/actions/workflows/" + (os.environ.get("WORKFLOW_FILE") or "watermark.yml") + "/dispatches",
             data=body, method="POST",
             headers={"Accept": "application/vnd.github+json",
                      "Authorization": "Bearer " + token,
