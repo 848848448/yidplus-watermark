@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pull watermark jobs from the YID PLUS control site, render, upload.
 The logs of this public repo are public: print counts only (no URLs, ids, captions or names)."""
-import json, os, subprocess, sys, time, urllib.request, shutil
+import json, os, signal, subprocess, sys, time, urllib.request, shutil
 
 BASE = (os.environ.get("CONTROL_URL") or "https://control.yidplus.com").rstrip("/")
 KEY = os.environ.get("WM_KEY") or ""
@@ -23,14 +23,64 @@ def get_jobs():
         print("control site not reachable:", type(e).__name__)
         return {}
 
-# Keep looking for ~4 minutes (every 20 s) so a video waits seconds, not until the next scheduled run.
-deadline = time.time() + 240
+# Self-chaining: one run stays awake for ~5 h 30 m, polling every 20 s, so a
+# video waits seconds, not until the next scheduled run. Near the end of the
+# run (after ~5 h 20 m) it dispatches the next run of this same workflow with
+# the built-in GITHUB_TOKEN, so the queue is watched around the clock; the
+# cron schedule stays as a backstop that restarts the chain. A failed dispatch
+# is logged and never fails this run; it is retried later in the run.
+RUN_SECONDS = 5.5 * 3600            # 5 h 30 m per run
+CHAIN_AFTER = 5 * 3600 + 20 * 60    # dispatch the next run after 5 h 20 m
+CHAINED = False                     # True once the next run has been dispatched
+
+def dispatch_next():
+    """Start the next run of this workflow (workflow_dispatch, ref main)."""
+    global CHAINED
+    if CHAINED:
+        return
+    token = os.environ.get("GH_TOKEN") or ""
+    if not token:
+        print("chain: GH_TOKEN not set, cannot dispatch the next run")
+        CHAINED = True  # nothing to retry without a token
+        return
+    try:
+        body = json.dumps({"ref": "main"}).encode()
+        r = urllib.request.Request(
+            "https://api.github.com/repos/848848448/yidplus-watermark/actions/workflows/watermark.yml/dispatches",
+            data=body, method="POST",
+            headers={"Accept": "application/vnd.github+json",
+                     "Authorization": "Bearer " + token,
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            print("chain: dispatched the next run, HTTP", resp.status)
+        CHAINED = True
+    except Exception as e:
+        print("chain: dispatch failed:", type(e).__name__)
+
+_stop = False
+def _request_stop(signum, frame):
+    global _stop
+    _stop = True
+    print("chain: stop requested, handing over to the next run")
+signal.signal(signal.SIGTERM, _request_stop)
+signal.signal(signal.SIGINT, _request_stop)
+
+start = time.time()
+deadline = start + RUN_SECONDS
 j = get_jobs(); jobs = j.get("jobs") or []
-while not jobs and time.time() < deadline:
-    time.sleep(20)
+while not jobs and time.time() < deadline and not _stop:
+    for _ in range(20):
+        if _stop:
+            break
+        time.sleep(1)
+    if _stop:
+        break
+    if not CHAINED and time.time() - start >= CHAIN_AFTER:
+        dispatch_next()
     j = get_jobs(); jobs = j.get("jobs") or []
 print("jobs:", len(jobs))
 if not jobs:
+    dispatch_next()
     sys.exit(0)
 wm = j.get("wm") or {}
 try:
@@ -43,6 +93,7 @@ except Exception as e:
     for job in jobs:
         try: req("POST", "/api/wm/fail?id=" + job["id"], data=json.dumps({"error": "render setup failed"}).encode(), headers={"content-type": "application/json"})
         except Exception: pass
+    dispatch_next()
     sys.exit(0)
 open("logo.png", "wb").write(logo)
 
@@ -76,6 +127,8 @@ for job in jobs:
         print("1 video failed:", type(e).__name__)
         try: req("POST", "/api/wm/fail?id=" + jid, data=json.dumps({"error": str(e)[:200]}).encode(), headers={"content-type": "application/json"})
         except Exception: pass
-    for f in ("in.mp4", "out.mp4"):
-        try: os.remove(f)
-        except Exception: pass
+for f in ("in.mp4", "out.mp4"):
+    try: os.remove(f)
+    except Exception: pass
+# Hand the watch over to the next run before this one ends.
+dispatch_next()
