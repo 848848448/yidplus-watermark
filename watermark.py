@@ -109,17 +109,58 @@ for job in jobs:
         rq = urllib.request.Request(job["src"], headers={"user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36", "referer": "https://yidstatus.com/"})
         with urllib.request.urlopen(rq, timeout=180) as resp, open("in.mp4", "wb") as fo:
             shutil.copyfileobj(resp, fo)
-        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", "in.mp4"], capture_output=True, text=True, check=True)
-        s = json.loads(pr.stdout)["streams"][0]
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json", "in.mp4"], capture_output=True, text=True, check=True)
+        pj = json.loads(pr.stdout)
+        s = pj["streams"][0]
         W, Hh = int(s["width"]), int(s["height"])
-        base = min(W, Hh) if Hh > W else W          # portrait: size is % of the width; same for landscape
-        lw = max(40, int(base * size / 100)) // 2 * 2
-        m = int(base * margin / 100)
-        x = f"{m}" if corner[1] == "l" else f"W-w-{m}"
-        y = f"{m}" if corner[0] == "t" else f"H-h-{m}"
-        flt = f"[1:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={opa:.2f}[wm];[0:v][wm]overlay={x}:{y}:format=auto,format=yuv420p[v]"
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", "in.mp4", "-i", "logo.png", "-filter_complex", flt, "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "copy", "-movflags", "+faststart", "out.mp4"]
-        subprocess.run(cmd, check=True, timeout=600)
+        dur = max(1.0, float((pj.get("format") or {}).get("duration") or 1))
+        # "Send my video": logo only when this job wants it; always fit the
+        # 17 MB email-attach cap (made smaller, still clear) or it cannot go.
+        want_wm = job.get("watermark", True) is not False
+        max_bytes = int(job.get("max_bytes") or 17 * 1024 * 1024)
+        target = int(max_bytes * 0.95)
+        in_size = os.path.getsize("in.mp4")
+        def render(bitrate_k=None):
+            base = min(W, Hh) if Hh > W else W
+            lw = max(40, int(base * size / 100)) // 2 * 2
+            m = int(base * margin / 100)
+            x = f"{m}" if corner[1] == "l" else f"W-w-{m}"
+            y = f"{m}" if corner[0] == "t" else f"H-h-{m}"
+            cap = 0
+            if bitrate_k:
+                cap = 854 if bitrate_k < 700 else 1280 if bitrate_k < 1500 else 0
+            scale = f"scale='if(gt(iw,ih),min({cap},iw),-2)':'if(gt(iw,ih),-2,min({cap},ih))'," if cap else ""
+            if want_wm:
+                flt = f"[0:v]{scale}format=yuv420p[bg];[1:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={opa:.2f}[wm];[bg][wm]overlay={x}:{y}:format=auto,format=yuv420p[v]"
+                cmd = ["ffmpeg", "-y", "-v", "error", "-i", "in.mp4", "-i", "logo.png", "-filter_complex", flt, "-map", "[v]", "-map", "0:a?"]
+            else:
+                cmd = ["ffmpeg", "-y", "-v", "error", "-i", "in.mp4", "-vf", f"{scale}format=yuv420p", "-map", "0:v:0", "-map", "0:a?"]
+            cmd += ["-c:v", "libx264", "-preset", "veryfast"]
+            if bitrate_k:
+                cmd += ["-b:v", f"{int(bitrate_k)}k", "-maxrate", f"{int(bitrate_k * 1.15)}k", "-bufsize", f"{int(bitrate_k * 2)}k", "-c:a", "aac", "-b:a", "96k"]
+            else:
+                cmd += ["-crf", "23", "-c:a", "copy"]
+            cmd += ["-movflags", "+faststart", "out.mp4"]
+            try:
+                subprocess.run(cmd, check=True, timeout=900)
+            except subprocess.CalledProcessError:
+                if bitrate_k:
+                    raise
+                cmd[cmd.index("copy")] = "aac"
+                subprocess.run(cmd, check=True, timeout=900)
+            return os.path.getsize("out.mp4")
+        def fit_bitrate():
+            total_k = target * 8 / dur / 1000
+            return max(120, int(total_k - 110))
+        if in_size <= target and want_wm:
+            out_size = render()
+            if out_size > max_bytes:
+                out_size = render(fit_bitrate())
+        else:
+            out_size = render(fit_bitrate())
+        if out_size > max_bytes:
+            out_size = render(max(100, int(fit_bitrate() * max_bytes / out_size * 0.92)))
+        print("rendered bytes:", out_size)
         data = open("out.mp4", "rb").read()
         st, _ = req("PUT", "/api/wm/done?id=" + jid, data=data, headers={"content-type": "video/mp4"}, timeout=300)
         print(f"rendered 1 video in {time.time()-t0:.0f}s")
